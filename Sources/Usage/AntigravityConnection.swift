@@ -1,198 +1,605 @@
+import CFNetwork
+import Darwin
 import Foundation
 
 enum AntigravityConnection {
-    struct Credential {
-        let accessToken: String
+    static let defaultTimeout: TimeInterval = 30
+    static let maxStdoutBytes = 2_097_152
+    static let maxStderrBytes = 65_536
+
+    enum CLIError: Error, Equatable {
+        case cliNotFound
+        case timeout
+        case signInRequired
+        case networkFailure
+        case nonZeroExit(Int32)
+        case emptyOutput
+        case invalidJSON
+        case nonSuccessStatus(String)
+        case usageDataMissing
+        case noValidBuckets
     }
 
-    private struct StoredCredential: Decodable {
-        let token: Token
-        struct Token: Decodable {
-            let access_token: String
-            let expiry: String
-        }
+    struct CLIOutput: Equatable {
+        let exitCode: Int32
+        let stdout: Data
+        let stderr: Data
     }
 
-    static func credential(from data: Data, now: Date = Date()) throws -> Credential {
-        guard data.count <= 1_048_576 else { throw ProviderConnectionError.invalidResponse }
-        var payload = data
-        if let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           raw.hasPrefix("go-keyring-base64:") {
-            guard let decoded = Data(base64Encoded: String(raw.dropFirst("go-keyring-base64:".count))) else {
-                throw ProviderConnectionError.invalidResponse
+    typealias CLIRunner = @Sendable (
+        _ executable: String,
+        _ arguments: [String],
+        _ environment: [String: String],
+        _ timeout: TimeInterval
+    ) async throws -> CLIOutput
+
+    static func locateCLI(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        isExecutable: (String) -> Bool = isExecutableFile
+    ) -> String? {
+        var candidates: [String] = []
+        if let pathValue = environment["PATH"] {
+            for entry in pathValue.split(separator: ":") {
+                let dir = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dir.isEmpty else { continue }
+                let trimmed = dir == "/" ? "/" : dir.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+                candidates.append(trimmed == "/" ? "/agy" : "\(trimmed)/agy")
             }
-            payload = decoded
         }
-        let stored = try JSONDecoder().decode(StoredCredential.self, from: payload)
-        guard !stored.token.access_token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ProviderConnectionError.signIn
+        let home = homeDirectory.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        if !home.isEmpty {
+            candidates.append("\(home)/.local/bin/agy")
         }
-        guard let expiry = ProviderPayload.date(stored.token.expiry) else {
-            throw ProviderConnectionError.invalidResponse
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/opt/local/bin/agy"
+        ])
+
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if isExecutable(candidate) {
+                return candidate
+            }
         }
-        guard expiry > now else { throw ProviderConnectionError.expired }
-        return Credential(accessToken: stored.token.access_token)
+        return nil
+    }
+
+    static func isExecutableFile(atPath path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else { return false }
+        return FileManager.default.isExecutableFile(atPath: path)
     }
 
     static func fetch() async throws -> ConnectedUsage {
-        let data = try await Task.detached(priority: .utility) { try readCLICredential() }.value
-        try Task.checkCancellation()
-        return try await fetch(credentialData: data, send: send)
+        try await fetch(
+            locate: { locateCLI() },
+            environment: resolvedEnvironment(),
+            timeout: defaultTimeout,
+            now: Date(),
+            run: runProcess
+        )
     }
 
-    static func fetch(credentialData: Data,
-                      send: (URLRequest) async throws -> Data) async throws -> ConnectedUsage {
-        let credential = try credential(from: credentialData)
-        let loadRequest = try request("loadCodeAssist", token: credential.accessToken,
-                                     body: LoadRequest(metadata: Metadata(ideType: "ANTIGRAVITY")))
-        let load = try JSONDecoder().decode(LoadResponse.self, from: await send(loadRequest))
-        guard let project = load.cloudaicompanionProject, !project.isEmpty else {
-            throw ProviderConnectionError.invalidResponse
+    static func fetch(
+        locate: () -> String?,
+        environment: [String: String] = [:],
+        timeout: TimeInterval = defaultTimeout,
+        now: Date = Date(),
+        run: CLIRunner
+    ) async throws -> ConnectedUsage {
+        guard let executable = locate() else {
+            throw CLIError.cliNotFound
         }
         try Task.checkCancellation()
-        let quotaRequest = try request("retrieveUserQuotaSummary", token: credential.accessToken,
-                                      body: QuotaRequest(project: project))
-        var usage = try parse(await send(quotaRequest))
-        usage.accountID = project
-        usage.plan = load.paidTier?.name ?? load.currentTier?.name
-        return usage
+        let output = try await run(executable, ["usage", "--json"], environment, timeout)
+        try Task.checkCancellation()
+        return try processOutput(output, now: now)
     }
 
-    // agy owns token refresh and writes. Match its exact Keychain item, never the desktop app's storage.
-    private static func readCLICredential() throws -> Data {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timeout)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        timeout.cancel()
-        guard process.terminationStatus == 0, !data.isEmpty else { throw ProviderConnectionError.signIn }
-        return data
-    }
-
-    private struct Metadata: Encodable { let ideType: String }
-    private struct LoadRequest: Encodable { let metadata: Metadata }
-    private struct QuotaRequest: Encodable { let project: String }
-    private struct LoadResponse: Decodable {
-        let cloudaicompanionProject: String?
-        let currentTier: Tier?
-        let paidTier: Tier?
-    }
-
-    private static func request<Body: Encodable>(_ method: String, token: String, body: Body) throws -> URLRequest {
-        // Match agy's backend; the production host can return an unrelated, unused quota.
-        guard let url = URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:\(method)") else {
-            throw ProviderConnectionError.invalidResponse
+    static func processOutput(_ output: CLIOutput, now: Date = Date()) throws -> ConnectedUsage {
+        guard output.exitCode == 0 else {
+            throw classifyFailure(exitCode: output.exitCode, stdout: output.stdout, stderr: output.stderr)
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 12
-        request.httpBody = try JSONEncoder().encode(body)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // The backend gates Gemini and Argon buckets on the versioned CLI client profile.
-        request.setValue("antigravity/cli/1.4.2", forHTTPHeaderField: "User-Agent")
-        return request
+        let trimmed = trimWhitespace(output.stdout)
+        guard !trimmed.isEmpty else {
+            throw CLIError.emptyOutput
+        }
+        return try parse(output.stdout, now: now, stderr: output.stderr)
     }
 
-    private static func send(_ request: URLRequest) async throws -> Data {
-        let session = URLSession(configuration: .ephemeral, delegate: NoProviderRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw ProviderConnectionError.invalidResponse }
-        guard response.statusCode == 200 else { throw ProviderConnectionError.http(response.statusCode) }
-        guard data.count <= 2_097_152 else { throw ProviderConnectionError.invalidResponse }
-        return data
+    // agy owns authentication, Keychain storage, and token refresh.
+    // Never read, store, or refresh OAuth credentials directly here.
+    static func runProcess(
+        executable: String,
+        arguments: [String],
+        environment: [String: String] = resolvedEnvironment(),
+        timeout: TimeInterval = defaultTimeout
+    ) async throws -> CLIOutput {
+        try Task.checkCancellation()
+        let state = ProcessExecutionState()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executable)
+                    process.arguments = arguments
+                    process.environment = environment
+                    process.currentDirectoryURL = FileManager.default.temporaryDirectory
+
+                    let stdoutPipe = Pipe()
+                    let stderrPipe = Pipe()
+                    process.standardInput = FileHandle.nullDevice
+                    process.standardOutput = stdoutPipe
+                    process.standardError = stderrPipe
+
+                    let stdoutHandle = stdoutPipe.fileHandleForReading
+                    let stderrHandle = stderrPipe.fileHandleForReading
+                    let stdoutCollector = BoundedDataCollector(limit: maxStdoutBytes)
+                    let stderrCollector = BoundedDataCollector(limit: maxStderrBytes)
+                    let ioGroup = DispatchGroup()
+
+                    do {
+                        try process.run()
+                    } catch {
+                        try? stdoutHandle.close()
+                        try? stderrHandle.close()
+                        continuation.resume(throwing: classifySpawnError(error))
+                        return
+                    }
+
+                    state.attach(process)
+
+                    if state.wasCancelled {
+                        state.terminateRunningProcess()
+                    }
+
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        stdoutCollector.readAll(from: stdoutHandle)
+                        ioGroup.leave()
+                    }
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        stderrCollector.readAll(from: stderrHandle)
+                        ioGroup.leave()
+                    }
+
+                    let timeoutItem = DispatchWorkItem {
+                        guard state.markTimedOut() else { return }
+                        state.terminateRunningProcess()
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(
+                        deadline: .now() + max(0.05, timeout),
+                        execute: timeoutItem
+                    )
+
+                    process.waitUntilExit()
+                    timeoutItem.cancel()
+                    state.detach()
+
+                    // Wait briefly for pipe readers to observe EOF after termination.
+                    _ = ioGroup.wait(timeout: .now() + 2)
+
+                    if state.wasCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if state.didTimeout {
+                        continuation.resume(throwing: CLIError.timeout)
+                        return
+                    }
+                    if stdoutCollector.didOverflow {
+                        continuation.resume(throwing: CLIError.invalidJSON)
+                        return
+                    }
+                    let exitCode = process.terminationReason == .exit
+                        ? process.terminationStatus
+                        : (128 + process.terminationStatus)
+                    continuation.resume(returning: CLIOutput(
+                        exitCode: exitCode,
+                        stdout: stdoutCollector.data,
+                        stderr: stderrCollector.data
+                    ))
+                }
+            }
+        } onCancel: {
+            state.cancelAndTerminate()
+        }
     }
 
-    static func parse(_ data: Data) throws -> ConnectedUsage {
-        let root = try JSONDecoder().decode(Response.self, from: data)
-        let groups = root.response?.groups ?? root.summary?.groups ?? root.groups ?? []
+    static func resolvedEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        guard let url = URL(string: "https://oauth2.googleapis.com/token"),
+              let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
+              let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings)
+                  .takeRetainedValue() as? [[String: Any]] else {
+            return base
+        }
+        return ProviderSessionRecovery.proxyEnvironment(base, proxies: proxies)
+    }
+
+    static func parse(_ data: Data, now: Date = Date(), stderr: Data = Data()) throws -> ConnectedUsage {
+        guard data.count <= maxStdoutBytes else { throw CLIError.invalidJSON }
+        let trimmed = trimWhitespace(data)
+        guard !trimmed.isEmpty else { throw CLIError.emptyOutput }
+
+        let root: CLIResponse
+        do {
+            root = try JSONDecoder().decode(CLIResponse.self, from: trimmed)
+        } catch {
+            throw CLIError.invalidJSON
+        }
+
+        guard let status = trimmedNonEmpty(root.status) else {
+            throw CLIError.invalidJSON
+        }
+        guard status == "SUCCESS" else {
+            let errorDetail = extractErrorText(from: trimmed) ?? ""
+            let stderrText = String(data: stderr, encoding: .utf8) ?? ""
+            let combined = "\(status) \(errorDetail) \(stderrText)"
+            if let classified = classifyMessage(combined) {
+                throw classified
+            }
+            throw CLIError.nonSuccessStatus(status)
+        }
+
+        guard let groups = root.usage_data?.groups, !groups.isEmpty else {
+            throw CLIError.usageDataMissing
+        }
+
         var limits: [ConnectedLimit] = []
-        for group in groups {
-            let groupID = group.groupId ?? group.displayName ?? "default"
-            for bucket in group.buckets ?? [] where bucket.disabled != true {
-                let remaining = bucket.remainingFraction ?? bucket.remaining?.fraction
-                let used = ProviderPayload.fraction(remaining).map { 1 - $0 }
-                let label = bucket.displayName ?? bucket.bucketId ?? "Usage"
-                let kind = limitKind(label)
-                limits.append(ConnectedLimit(id: bucket.bucketId ?? label, label: shortLabel(label, kind: kind),
-                    usedFraction: used, resetAt: ProviderPayload.date(bucket.resetTime),
-                    groupID: groupID, groupLabel: group.displayName, kind: kind))
+        var seen = Set<String>()
+
+        for (groupIndex, group) in groups.enumerated() {
+            let groupName = trimmedNonEmpty(group.name)
+            let groupDescription = trimmedNonEmpty(group.description)
+            let groupID = groupName ?? "group-\(groupIndex)"
+            let groupLabel = groupName ?? groupDescription
+
+            for (bucketIndex, bucket) in (group.buckets ?? []).enumerated() where bucket.disabled != true {
+                guard let remaining = bucket.remaining_fraction.flatMap({ ProviderPayload.fraction($0.value) }) else {
+                    continue
+                }
+                let used = 1 - remaining
+                let bucketID = trimmedNonEmpty(bucket.id)
+                    ?? trimmedNonEmpty(bucket.name)
+                    ?? trimmedNonEmpty(bucket.window)
+                    ?? "bucket-\(bucketIndex)"
+                let dedupeKey = "\(groupID)|\(bucketID)"
+                guard seen.insert(dedupeKey).inserted else { continue }
+
+                let kind = limitKind(window: bucket.window, fallbackName: bucket.name ?? bucket.description)
+                let label = shortLabel(kind: kind, window: bucket.window, name: bucket.name, id: bucketID)
+                let resetAt = validResetDate(bucket.reset_time)
+
+                limits.append(ConnectedLimit(
+                    id: bucketID,
+                    label: label,
+                    usedFraction: used,
+                    resetAt: resetAt,
+                    groupID: groupID,
+                    groupLabel: groupLabel,
+                    kind: kind
+                ))
             }
         }
-        let status = root.userStatus
-        if limits.isEmpty {
-            for model in status?.cascadeModelConfigData?.clientModelConfigs ?? [] {
-                guard let quota = model.quotaInfo else { continue }
-                let identity = model.modelOrAlias?.model ?? model.label ?? "model"
-                limits.append(ConnectedLimit(id: identity, label: "Usage",
-                    usedFraction: ProviderPayload.fraction(quota.remainingFraction).map { 1 - $0 },
-                    resetAt: ProviderPayload.date(quota.resetTime),
-                    groupID: identity, groupLabel: model.label ?? identity))
-            }
+
+        guard !limits.isEmpty else {
+            throw CLIError.noValidBuckets
         }
-        var seen: Set<String> = []
-        limits = limits.filter { seen.insert("\($0.groupID)|\($0.id)").inserted }
-        guard !limits.isEmpty else { throw ProviderConnectionError.invalidResponse }
-        return ConnectedUsage(limits: limits, account: status?.email, accountID: status?.email,
-            plan: status?.userTier?.name ?? status?.planStatus?.planInfo?.planName, updatedAt: Date())
+        return ConnectedUsage(limits: limits, updatedAt: now)
     }
 
-    private static func limitKind(_ label: String) -> ConnectedLimitKind {
-        let value = label.lowercased()
-        if value.contains("week") || value.contains("7d") { return .weekly }
-        if value.contains("five") || value.contains("5h") || value.contains("5 hour") { return .session }
+    static func failedSnapshot(previous: ConnectedUsage?, error: Error) -> ConnectedUsage {
+        let (message, needsLogin) = describe(error)
+        if !needsLogin, var previous, !previous.limits.isEmpty, previous.updatedAt != nil {
+            previous.message = message
+            previous.refreshFailed = true
+            return previous
+        }
+        return ConnectedUsage(message: message, needsLogin: needsLogin)
+    }
+
+    static func describe(_ error: Error) -> (message: String, needsLogin: Bool) {
+        switch error {
+        case CLIError.cliNotFound:
+            return ("agy CLI was not found. Install it or add it to PATH, then refresh.", false)
+        case CLIError.timeout:
+            return ("Antigravity usage query timed out. Try refreshing again.", false)
+        case CLIError.signInRequired:
+            return ("Open agy CLI to restore your session, then refresh the connection.", true)
+        case CLIError.networkFailure:
+            return ("Could not connect to Antigravity. Check your network, then refresh.", false)
+        case CLIError.emptyOutput:
+            return ("agy CLI returned no usage data. Try refreshing again.", false)
+        case CLIError.invalidJSON:
+            return ("Could not parse Antigravity usage data from agy CLI.", false)
+        case CLIError.nonSuccessStatus:
+            return ("Antigravity usage query failed. Try refreshing again.", false)
+        case CLIError.usageDataMissing, CLIError.noValidBuckets:
+            return ("Antigravity usage data is unavailable from agy CLI.", false)
+        case CLIError.nonZeroExit:
+            return ("Could not query Antigravity usage from agy CLI. Check your CLI setup, then refresh.", false)
+        default:
+            return ("Could not read Antigravity usage. Try refreshing the connection.", false)
+        }
+    }
+
+    private static func classifyFailure(exitCode: Int32, stdout: Data, stderr: Data) -> CLIError {
+        if let jsonStatus = extractStatus(from: stdout), jsonStatus != "SUCCESS" {
+            let errorDetail = extractErrorText(from: stdout) ?? ""
+            let stderrText = String(data: stderr, encoding: .utf8) ?? ""
+            if let classified = classifyMessage("\(jsonStatus) \(errorDetail) \(stderrText)") {
+                return classified
+            }
+            return .nonSuccessStatus(jsonStatus)
+        }
+        let combined = [
+            String(data: stderr, encoding: .utf8) ?? "",
+            String(data: stdout, encoding: .utf8) ?? ""
+        ].joined(separator: " ")
+        if let classified = classifyMessage(combined) {
+            return classified
+        }
+        return .nonZeroExit(exitCode)
+    }
+
+    private static func classifyMessage(_ text: String) -> CLIError? {
+        let lower = text.lowercased()
+        let authKeywords = [
+            "not signed in", "not logged in", "sign in", "login required",
+            "authentication required", "unauthenticated", "auth_required",
+            "no credentials", "token expired", "invalid_grant", "agy login",
+            "please log in", "please login"
+        ]
+        if authKeywords.contains(where: { lower.contains($0) }) {
+            return .signInRequired
+        }
+        let networkKeywords = [
+            "network", "connection refused", "connection reset", "no such host",
+            "could not resolve", "dns", "offline", "timed out", "timeout",
+            "dial tcp", "tls", "eof", "unreachable", "proxy", "socket"
+        ]
+        if networkKeywords.contains(where: { lower.contains($0) }) {
+            return .networkFailure
+        }
+        return nil
+    }
+
+    private static func classifySpawnError(_ error: Error) -> CLIError {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return .cliNotFound
+        }
+        if nsError.domain == NSCocoaErrorDomain &&
+            (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError) {
+            return .cliNotFound
+        }
+        return .nonZeroExit(-1)
+    }
+
+    private static func limitKind(window: String?, fallbackName: String?) -> ConnectedLimitKind {
+        if let rawWindow = trimmedNonEmpty(window) {
+            let value = rawWindow.lowercased()
+            if value == "weekly" || value == "week" || value == "7d" || value == "1w"
+                || value == "seven_day" || value == "seven-day" || value == "604800s"
+                || value.contains("week") || value.contains("7d") || value.contains("1w") {
+                return .weekly
+            }
+            if value == "5h" || value == "5_h" || value == "five_hour" || value == "five-hour"
+                || value == "five hour" || value == "fivehour" || value == "18000s"
+                || value.contains("5h") || value.contains("five hour") || value.contains("five_hour")
+                || value.contains("five-hour") || value.contains("session") {
+                return .session
+            }
+            return .other
+        }
+        if let rawName = trimmedNonEmpty(fallbackName) {
+            let value = rawName.lowercased()
+            if value.contains("week") || value.contains("7d") { return .weekly }
+            if value.contains("five") || value.contains("5h") || value.contains("5 hour") { return .session }
+        }
         return .other
     }
 
-    private static func shortLabel(_ label: String, kind: ConnectedLimitKind) -> String {
+    private static func shortLabel(kind: ConnectedLimitKind, window: String?, name: String?, id: String) -> String {
         switch kind {
         case .session: return "5h"
         case .weekly: return "week"
-        default: return label
+        default: return trimmedNonEmpty(window) ?? trimmedNonEmpty(name) ?? id
         }
     }
 
-    private struct Response: Decodable {
-        let response: Summary?
-        let summary: Summary?
-        let groups: [Group]?
-        let userStatus: Status?
+    private static func validResetDate(_ raw: String?) -> Date? {
+        guard let text = trimmedNonEmpty(raw),
+              let date = ProviderPayload.date(text),
+              date.timeIntervalSince1970 > 0 else {
+            return nil
+        }
+        return date
     }
-    private struct Summary: Decodable { let groups: [Group]? }
-    private struct Group: Decodable { let groupId: String?; let displayName: String?; let buckets: [Bucket]? }
-    private struct Bucket: Decodable {
-        let bucketId: String?
-        let displayName: String?
+
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func trimWhitespace(_ data: Data) -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { return data }
+        return Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+    }
+
+    private static func extractStatus(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = object["status"] as? String else { return nil }
+        return trimmedNonEmpty(status)
+    }
+
+    private static func extractErrorText(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let error = object["error"] as? String { return error }
+        if let errorDict = object["error"] as? [String: Any] {
+            return [errorDict["code"], errorDict["message"], errorDict["status"]]
+                .compactMap { $0 as? String }
+                .joined(separator: " ")
+        }
+        return object["message"] as? String
+    }
+
+    private struct CLIResponse: Decodable {
+        let status: String?
+        let usage_data: UsageData?
+    }
+
+    private struct UsageData: Decodable {
+        let groups: [UsageGroup]?
+    }
+
+    private struct UsageGroup: Decodable {
+        let name: String?
+        let description: String?
+        let buckets: [UsageBucket]?
+    }
+
+    private struct UsageBucket: Decodable {
+        let id: String?
+        let name: String?
+        let description: String?
+        let window: String?
+        let remaining_fraction: OptionalNumericFraction?
+        let reset_time: String?
         let disabled: Bool?
-        let remainingFraction: Double?
-        let remaining: Remaining?
-        let resetTime: String?
     }
-    private struct Remaining: Decodable {
-        let remainingFraction: Double?
-        let `case`: String?
+
+    private struct OptionalNumericFraction: Decodable {
         let value: Double?
-        var fraction: Double? { remainingFraction ?? (`case` == "remainingFraction" ? value : nil) }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                value = nil
+                return
+            }
+            // Reject booleans, strings, arrays, and objects without failing valid sibling buckets.
+            if (try? container.decode(Bool.self)) != nil {
+                value = nil
+                return
+            }
+            if let number = try? container.decode(Double.self), number.isFinite {
+                value = number
+                return
+            }
+            value = nil
+        }
     }
-    private struct Status: Decodable {
-        let email: String?
-        let userTier: Tier?
-        let planStatus: PlanStatus?
-        let cascadeModelConfigData: Models?
+}
+
+private final class BoundedDataCollector: @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var overflowed = false
+
+    init(limit: Int) {
+        self.limit = limit
     }
-    private struct Tier: Decodable { let name: String? }
-    private struct PlanStatus: Decodable { let planInfo: PlanInfo? }
-    private struct PlanInfo: Decodable { let planName: String? }
-    private struct Models: Decodable { let clientModelConfigs: [Model]? }
-    private struct Model: Decodable { let label: String?; let modelOrAlias: ModelAlias?; let quotaInfo: Quota? }
-    private struct ModelAlias: Decodable { let model: String? }
-    private struct Quota: Decodable { let remainingFraction: Double?; let resetTime: String? }
+
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return buffer
+    }
+
+    var didOverflow: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return overflowed
+    }
+
+    func readAll(from handle: FileHandle) {
+        defer { try? handle.close() }
+        while true {
+            let chunk = handle.availableData
+            if chunk.isEmpty { return }
+            lock.lock()
+            let remaining = limit - buffer.count
+            if remaining > 0 {
+                buffer.append(chunk.prefix(remaining))
+            }
+            if chunk.count > remaining {
+                overflowed = true
+            }
+            lock.unlock()
+        }
+    }
+}
+
+private final class ProcessExecutionState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+    private var timedOut = false
+
+    var wasCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    var didTimeout: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timedOut
+    }
+
+    func attach(_ process: Process) {
+        lock.lock()
+        self.process = process
+        lock.unlock()
+    }
+
+    func detach() {
+        lock.lock()
+        self.process = nil
+        lock.unlock()
+    }
+
+    func markTimedOut() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled, !timedOut else { return false }
+        timedOut = true
+        return true
+    }
+
+    func terminateRunningProcess() {
+        lock.lock()
+        let runningProcess = process
+        lock.unlock()
+        guard let runningProcess, runningProcess.isRunning else { return }
+        let pid = runningProcess.processIdentifier
+        runningProcess.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let stillAttached = self.process === runningProcess
+            self.lock.unlock()
+            if stillAttached && runningProcess.isRunning {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    func cancelAndTerminate() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+        terminateRunningProcess()
+    }
 }

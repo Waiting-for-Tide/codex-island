@@ -167,6 +167,7 @@ swiftc \
   Sources/Model/ProviderQuotaPreferences.swift \
   Sources/Usage/ConnectedUsage.swift \
   Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
   Sources/Usage/AntigravityConnection.swift \
   Tests/ProviderConnectionTests.swift
 
@@ -181,6 +182,7 @@ swiftc \
   Sources/Usage/AppUsage.swift \
   Sources/Usage/ConnectedUsage.swift \
   Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
   Sources/Usage/AntigravityConnection.swift \
   Tests/AntigravityCLIConnectionTests.swift
 
@@ -194,6 +196,7 @@ swiftc \
   Sources/Usage/AppUsage.swift \
   Sources/Usage/ConnectedUsage.swift \
   Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
   Sources/Usage/AntigravityConnection.swift \
   Tests/GrokBillingTests.swift
 

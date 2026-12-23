@@ -85,18 +85,25 @@ struct ProviderConnectionTests {
         let invalid = try GrokConnection.parse(data(#"{"config":{"creditUsagePercent":-10}}"#))
         expect(invalid.primary == nil, "negative quota is not a reading")
 
-        let summary = try AntigravityConnection.parse(data(#"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Five hours","remaining":{"case":"remainingFraction","value":0.7}},{"displayName":"Weekly","remainingFraction":0},{"disabled":true,"remainingFraction":1}]}]}}"#))
+        let summary = try AntigravityConnection.parse(data(#"{"status":"SUCCESS","response":{"ok":true},"usage_data":{"groups":[{"name":"Gemini Models","description":"Gemini quota","buckets":[{"id":"gemini-5h","name":"Five hours","window":"5h","remaining_fraction":0.7,"reset_time":"2099-01-01T05:00:00Z"},{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0,"reset_time":"2099-01-08T00:00:00Z"},{"id":"disabled-bucket","window":"5h","disabled":true,"remaining_fraction":1}]}]}}"#))
         expect(summary.limits.count == 2, "reads quota groups and excludes disabled buckets")
         expect(abs((summary.primary?.usedFraction ?? 0) - 0.3) < 0.0001, "remaining converts to used")
         expect(summary.limits[1].usedFraction == 1, "zero remaining means fully used")
-        let missing = try AntigravityConnection.parse(data(#"{"groups":[{"displayName":"Gemini","buckets":[{"displayName":"Weekly"}]}]}"#))
-        expect(missing.primary == nil, "missing Antigravity fraction stays unknown")
-        let legacy = try AntigravityConnection.parse(data(#"{"userStatus":{"email":"fixture@example.test","cascadeModelConfigData":{"clientModelConfigs":[{"label":"Gemini","quotaInfo":{"remainingFraction":0.5,"resetTime":"2099-01-01T00:00:00.000Z"}}]}}}"#))
-        expect(legacy.primary?.usedFraction == 0.5 && legacy.account == "fixture@example.test", "legacy model quotas and identity are parsed")
         do {
-            _ = try AntigravityConnection.parse(data(#"{"userStatus":{}}"#))
-            expect(false, "availability-only response rejected")
-        } catch { expect(true, "availability-only response rejected") }
+            _ = try AntigravityConnection.parse(data(#"{"status":"SUCCESS","usage_data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-weekly","window":"weekly"}]}]}}"#))
+            expect(false, "missing remaining_fraction is rejected instead of synthesizing zero")
+        } catch AntigravityConnection.CLIError.noValidBuckets {
+            expect(true, "missing remaining_fraction is rejected instead of synthesizing zero")
+        }
+        let multiGroup = try AntigravityConnection.parse(data(#"{"status":"SUCCESS","usage_data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00.000Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.25,"reset_time":"2099-01-01T05:00:00Z"}]}]}}"#))
+        expect(multiGroup.limits.count == 2 && Set(multiGroup.limits.map(\.groupID)) == ["Gemini Models", "Claude and GPT models"],
+               "groups keep distinct identities")
+        do {
+            _ = try AntigravityConnection.parse(data(#"{"status":"SUCCESS","response":{}}"#))
+            expect(false, "missing usage_data rejected")
+        } catch AntigravityConnection.CLIError.usageDataMissing {
+            expect(true, "missing usage_data rejected")
+        }
         let defaultsSelection = QuotaSelection()
         let automatic = ProviderQuotaPreferences.resolve(summary, selection: defaultsSelection)
         expect(automatic.map(\.kind) == [.session, .weekly], "Antigravity defaults order session then week")

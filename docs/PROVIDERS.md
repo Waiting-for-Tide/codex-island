@@ -75,19 +75,20 @@ not need to be running. Settings opens `agy` in Terminal when installed, or the
 official CLI installation page when missing. After signing in, choose Refresh
 connection.
 
-The adapter reads the CLI's macOS Keychain entry (`gemini` / `antigravity`) without
-writing it. On expiry or HTTP 401, the app runs `agy models` once,
-then rereads the Keychain and retries. The CLI owns token refresh and persistence.
-These model-list commands run without a prompt, with closed stdin and a 25-second
-timeout; they do not start an agent turn. Failed renewal is reported as a connection
-error, and HTTP 403 is not treated as proof of logout. It resolves the signed-in account's project via
-`loadCodeAssist`, then passes that project to `retrieveUserQuotaSummary`.
-Both requests use the CLI's `daily-cloudcode-pa.googleapis.com` backend and
-versioned CLI client profile (`User-Agent: antigravity/cli/1.4.2`). The backend
-can return only Claude/GPT buckets for a desktop-style or unversioned profile,
-even when the same account has Gemini and Argon quotas in `agy /usage`.
-The account project isolates display preferences and quota history. A Gemini API
-key alone is not treated as an Antigravity subscription login.
+The adapter executes the official `agy usage --json` command directly (no shell,
+closed stdin, 30-second timeout, system HTTPS proxy propagation) and never reads,
+stores, or refreshes OAuth tokens or macOS Keychain items directly. To handle GUI
+vs. terminal `PATH` differences, it locates `agy` across the process `PATH`,
+`~/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, and
+`/opt/local/bin/agy`. The CLI owns authentication, Keychain storage, and token
+renewal. Failures are classified explicitly (CLI not found, timeout, sign-in
+required, network failure, non-zero exit, empty output, invalid JSON, non-SUCCESS
+status, missing `usage_data`) instead of collapsing every error to a sign-in
+prompt. Non-login refresh failures retain the previous successful snapshot marked
+stale (`refreshFailed`) so temporary errors do not clear displayed readings,
+while sign-in failures clear stale quota. Unknown JSON fields are ignored and
+out-of-range or non-numeric `remaining_fraction` values are rejected rather than
+synthesizing misleading percentages.
 
 The standard Gemini Models group is preferred over separate Gemini model groups
 such as Gemini 4 Argon when present; otherwise an available Gemini group or

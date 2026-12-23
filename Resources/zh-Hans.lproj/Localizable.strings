@@ -217,6 +217,15 @@
 "Sign in with agy CLI to connect your subscription." = "通过 agy CLI 登录以连接你的订阅。";
 "Open agy CLI to restore your session, then refresh the connection." = "打开 agy CLI 恢复登录状态，然后刷新连接。";
 "Could not read Antigravity usage. Check your agy CLI login, then refresh." = "无法读取 Antigravity 用量。请检查 agy CLI 登录状态，然后刷新。";
+"agy CLI was not found. Install it or add it to PATH, then refresh." = "未找到 agy CLI。请安装或将其加入 PATH 后刷新。";
+"Antigravity usage query timed out. Try refreshing again." = "Antigravity 额度查询超时，请重试刷新。";
+"Could not connect to Antigravity. Check your network, then refresh." = "无法连接 Antigravity。请检查网络后刷新。";
+"agy CLI returned no usage data. Try refreshing again." = "agy CLI 未返回额度数据，请重试刷新。";
+"Could not parse Antigravity usage data from agy CLI." = "无法解析 agy CLI 返回的额度数据。";
+"Antigravity usage query failed. Try refreshing again." = "Antigravity 额度查询失败，请重试刷新。";
+"Antigravity usage data is unavailable from agy CLI." = "agy CLI 额度数据不可用。";
+"Could not query Antigravity usage from agy CLI. Check your CLI setup, then refresh." = "无法通过 agy CLI 查询 Antigravity 额度。请检查 CLI 配置后刷新。";
+"Could not read Antigravity usage. Try refreshing the connection." = "无法读取 Antigravity 用量，请重试刷新。";
 "Checking connection" = "正在检查连接";
 "Signed in" = "已登录";
 "Sign-in required" = "需要登录";
