@@ -292,6 +292,68 @@ struct EnterpriseUsageTests {
             usage: connectedUsage, limit: duplicateID)
         expect(connectedCrossing(geminiCrossing.next, otherGroupInput).pulse != nil,
                "Quota groups with matching bucket IDs still alert independently")
+
+        // D2 / R3-R1-03: `.other` unknown windows never trigger fixed-window alerts or pollute crossing memory,
+        // while `.session`, `.weekly`, and Grok `.credits` preserve existing behavior.
+        let fiveHourLimit = ConnectedLimit(id: "id-window:id=x&window=5h", label: "5h", usedFraction: 0.85,
+            resetAt: sharedReset, groupID: "G", kind: .session)
+        let other15hLimit = ConnectedLimit(id: "id-window:id=x&window=15h", label: "15h", usedFraction: 0.90,
+            resetAt: sharedReset, groupID: "G", kind: .other)
+        let other15hNoReset = ConnectedLimit(id: "id-window:id=y&window=15h", label: "15h", usedFraction: 0.96,
+            resetAt: nil, groupID: "G", kind: .other)
+        let grokCreditsLimit = ConnectedLimit(id: "credits", label: "Credits", usedFraction: 0.88,
+            resetAt: sharedReset, groupID: "default", kind: .credits)
+        let d2Usage = ConnectedUsage(limits: [fiveHourLimit, other15hLimit, other15hNoReset, grokCreditsLimit],
+                                     accountID: "d2-fixture")
+        let fiveHourInput = AlertDecision.WindowInput.connected(provider: .antigravity, visible: true,
+            usage: d2Usage, limit: fiveHourLimit)
+        let otherInput = AlertDecision.WindowInput.connected(provider: .antigravity, visible: true,
+            usage: d2Usage, limit: other15hLimit)
+        let otherNoResetInput = AlertDecision.WindowInput.connected(provider: .antigravity, visible: true,
+            usage: d2Usage, limit: other15hNoReset)
+        let grokCreditsInput = AlertDecision.WindowInput.connected(provider: .grok, visible: true,
+            usage: d2Usage, limit: grokCreditsLimit)
+
+        expect(AlertDecision.computeSeverity(inputs: [otherInput], warning: 80, critical: 95).isEmpty,
+               "D2 .other window with reset does not contribute fixed-window severity")
+        expect(AlertDecision.computeSeverity(inputs: [otherNoResetInput], warning: 80, critical: 95).isEmpty,
+               "D2 .other window without reset does not contribute fixed-window severity")
+        let otherCross = connectedCrossing([], otherInput)
+        expect(otherCross.pulse == nil && otherCross.next.isEmpty,
+               "D2 .other window with reset does not emit pulse or record crossing")
+        let otherNoResetCross = connectedCrossing([], otherNoResetInput)
+        expect(otherNoResetCross.pulse == nil && otherNoResetCross.next.isEmpty,
+               "D2 .other window without reset does not emit pulse or record crossing")
+
+        let fiveHourCross = connectedCrossing([], fiveHourInput)
+        expect(fiveHourCross.pulse?.severity == .warning && fiveHourCross.next.count == 1,
+               "D2 real 5h window still emits warning alert")
+        let afterOtherSwitch = connectedCrossing(fiveHourCross.next, otherInput)
+        expect(afterOtherSwitch.pulse == nil && afterOtherSwitch.next == fiveHourCross.next,
+               "D2 switching to .other preserves real 5h crossing memory intact")
+        expect(connectedCrossing(afterOtherSwitch.next, fiveHourInput).pulse == nil,
+               "D2 switching back to 5h does not duplicate alert")
+
+        expect(AlertDecision.computeSeverity(inputs: [grokCreditsInput], warning: 80, critical: 95)[.grok] == .warning,
+               "D2 Grok .credits retains existing severity behavior")
+        let grokCross = connectedCrossing([], grokCreditsInput)
+        expect(grokCross.pulse?.severity == .warning && grokCross.next.count == 1,
+               "D2 Grok .credits retains existing crossing alert behavior")
+
+        // R11-04: unstable index-only anonymous bucket IDs never trigger fixed-window alerts even if kind is synthetic .session/.weekly.
+        let unstableAnonLimit = ConnectedLimit(id: "fallback:group=Plain&bucket-0", label: "5h",
+            usedFraction: 0.96, resetAt: sharedReset, groupID: "Plain", kind: .session)
+        let unstableAnonUsage = ConnectedUsage(limits: [unstableAnonLimit], accountID: "r11-fixture")
+        let unstableAnonInput = AlertDecision.WindowInput.connected(provider: .antigravity, visible: true,
+            usage: unstableAnonUsage, limit: unstableAnonLimit)
+        expect(unstableAnonInput.unstableIdentity && unstableAnonInput.isExcludedFromFixedWindowAlerts,
+               "R11-04 unstable index-only anonymous bucket is excluded from fixed-window alerts")
+        expect(AlertDecision.computeSeverity(inputs: [unstableAnonInput], warning: 80, critical: 95).isEmpty,
+               "R11-04 unstable anonymous bucket produces no severity")
+        let unstableAnonCross = connectedCrossing([], unstableAnonInput)
+        expect(unstableAnonCross.pulse == nil && unstableAnonCross.next.isEmpty,
+               "R11-04 unstable anonymous bucket emits no pulse and records no crossing")
+
         if failures > 0 { exit(1) }
         print("PASS all Enterprise usage checks")
     }

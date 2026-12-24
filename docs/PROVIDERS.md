@@ -75,19 +75,74 @@ not need to be running. Settings opens `agy` in Terminal when installed, or the
 official CLI installation page when missing. After signing in, choose Refresh
 connection.
 
-The adapter reads the CLI's macOS Keychain entry (`gemini` / `antigravity`) without
-writing it. On expiry or HTTP 401, the app runs `agy models` once,
-then rereads the Keychain and retries. The CLI owns token refresh and persistence.
-These model-list commands run without a prompt, with closed stdin and a 25-second
-timeout; they do not start an agent turn. Failed renewal is reported as a connection
-error, and HTTP 403 is not treated as proof of logout. It resolves the signed-in account's project via
-`loadCodeAssist`, then passes that project to `retrieveUserQuotaSummary`.
-Both requests use the CLI's `daily-cloudcode-pa.googleapis.com` backend and
-versioned CLI client profile (`User-Agent: antigravity/cli/1.4.2`). The backend
-can return only Claude/GPT buckets for a desktop-style or unversioned profile,
-even when the same account has Gemini and Argon quotas in `agy /usage`.
-The account project isolates display preferences and quota history. A Gemini API
-key alone is not treated as an Antigravity subscription login.
+The adapter executes the official `agy usage --json` command directly (no shell,
+closed stdin, 30-second timeout, system HTTPS proxy propagation) and never reads,
+stores, or refreshes OAuth tokens or macOS Keychain items directly. To handle GUI
+vs. terminal `PATH` differences, it locates `agy` across the process `PATH`,
+`~/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, and
+`/opt/local/bin/agy`. The CLI owns authentication, Keychain storage, and token
+renewal. Failures are classified explicitly (CLI not found, timeout, sign-in
+required, network failure, non-zero exit, empty output, invalid JSON, non-SUCCESS
+status, missing `usage_data`) instead of collapsing every error to a sign-in
+prompt. Non-login refresh failures retain the previous successful snapshot marked
+stale (`refreshFailed`) so temporary errors do not clear displayed readings,
+while sign-in failures clear stale quota. Unknown JSON fields are ignored and
+out-of-range or non-numeric `remaining_fraction` values are rejected rather than
+synthesizing misleading percentages. Per-bucket `reset_time` accepts valid
+RFC3339/ISO8601 strings validated against the Gregorian calendar (impossible
+dates such as `2099-02-30` become `nil` rather than normalizing); missing, empty,
+invalid, epoch-0 sentinel, or non-string values (numbers, booleans, objects,
+arrays) become `nil` without fabricating a timestamp or failing valid sibling
+buckets. Duplicate buckets sharing the same identity merge
+deterministically regardless of input order: identical `remaining_fraction`
+values deduplicate and merge `reset_time` (identical timestamps deduplicate,
+a single valid timestamp overrides invalid ones, and conflicting valid
+timestamps conservatively drop to `nil`), while conflicting `remaining_fraction`
+values conservatively mark the bucket unavailable (`usedFraction = nil`,
+`resetAt = nil`) without picking first/last/min/max or stitching `reset_time`,
+logging only the bucket type and distinct count (never raw IDs). Groups whose
+explicit `group.id` is not a string are isolated and skipped without failing or
+merging valid sibling groups. Window classification uses exact matching on
+the trimmed, lowercased `window` field with finite `5h`/weekly alias sets and
+never falls back to substring matching or model names; empty or unknown windows
+stay `.other` with their valid quota and original window label preserved, and
+are excluded from fixed-window (`5h`/`weekly`) alerts. Explicit bucket IDs
+always use the sibling-independent canonical `id-window:` identity so adding,
+removing, or reordering another window never changes an existing metric's ID;
+missing bucket IDs use deterministic `fallback:group=...` identities, and
+explicit `group.id` values (`group-id:`) stay in a namespace disjoint from
+fallback groups (`group-name:` for names starting with reserved prefixes,
+`group-desc:` for description-only groups, and `group-empty:` when all group
+identifiers are absent, never depending on array index). Legacy saved preferences that lack provable identity equivalence (bare metric
+IDs, window-only IDs, implicit groups, or unverified group display names) are
+never speculatively auto-migrated based on candidate uniqueness, matching names,
+or matching windows; they stay `Unavailable` with their original selection and
+ambiguity markers (`blockedLegacyMetricIDs`, `blockedLegacyGroupIDs`,
+`blockedImplicitGroup`) preserved until the user explicitly reselects a
+canonical identity. Pinned canonical metrics must also carry an explicit
+`groupID` matching the target group; group-less pinned selections are blocked
+(`blockedImplicitGroup = true`) and return `Unavailable` rather than falling
+back or rebinding across groups, and direct `primary` lookups strictly filter
+by `groupID` when specified. Unpinned default selections (`QuotaSelection()`)
+continue using the standard group default rules. Index-only anonymous fallback buckets
+(`fallback:group=...&bucket-<index>`) remain viewable in the current unpinned
+response but are excluded from pinned long-term metrics, primary/Peek selection,
+fixed-window alerts, and persistent history recording.
+Error classification prioritizes (1) concrete network, TLS/SSL failure, or proxy
+transport failures—never bare status/config wording like `proxy enabled`,
+`TLS enabled`, `SSL verification enabled`, `network configuration loaded`, or
+`request timeout configured: 30s`—(2) explicit structured error
+codes (`UNAUTHENTICATED`, `INVALID_GRANT`, `AUTH_REQUIRED`, etc.), and
+(3) clause-level unstructured text analysis. Quoted or referenced login commands
+(such as `agy login`), advice, and negated auth-requirement statements (including
+`No valid credentials required`) do not
+clear snapshots, while independent credential-invalidity phrases (such as
+`no valid credentials found`, `Login required: no valid credentials`, or
+`no credentials found`) remain positive auth failures
+and unclassifiable errors return non-destructive refresh failures. Local
+launcher script write, permission, or open failures during `connect` preserve
+any existing successful snapshot with `refreshFailed = true` and
+`needsLogin = false` instead of falsely marking the account signed out.
 
 The standard Gemini Models group is preferred over separate Gemini model groups
 such as Gemini 4 Argon when present; otherwise an available Gemini group or

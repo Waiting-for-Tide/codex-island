@@ -103,23 +103,35 @@ final class ProviderConnectionStore: ObservableObject {
                 let fetched: ConnectedUsage
                 if provider == .muse {
                     fetched = try await MuseConnection.fetch()
+                } else if provider == .antigravity {
+                    fetched = try await AntigravityConnection.fetch()
                 } else {
                     fetched = try await ProviderSessionRecovery.fetch {
-                        try await (provider == .grok ? GrokConnection.fetch() : AntigravityConnection.fetch())
+                        try await GrokConnection.fetch()
                     } renew: {
-                        try await ProviderSessionRecovery.renew(provider == .grok ? "grok" : "agy")
+                        try await ProviderSessionRecovery.renew("grok")
                     }
                 }
                 guard !Task.isCancelled else { return }
+                if provider == .antigravity {
+                    ProviderQuotaPreferences.shared.migrateIfNeeded(
+                        fetched, for: fetched.storageScope(provider: provider))
+                }
                 snapshots[provider] = fetched
                 if fetched.accountID != nil || fetched.account != nil {
-                    for limit in fetched.limits {
+                    for limit in fetched.limits
+                    where !(provider == .antigravity && ProviderQuotaPreferences.isUnstableAnonymousBucketID(limit.id)) {
                         UsageHistoryStore.shared.record(key: fetched.historyKey(provider: provider, limit: limit),
                                                         window: limit.window, at: fetched.updatedAt ?? Date())
                     }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                if provider == .antigravity {
+                    snapshots[provider] = AntigravityConnection.failedSnapshot(
+                        previous: snapshots[provider], error: error)
+                    return
+                }
                 let museFailure = error as? MuseConnection.Failure
                 let error = museFailure?.underlying ?? error
                 var message: String
@@ -132,15 +144,13 @@ final class ProviderConnectionStore: ObservableObject {
                      ProviderConnectionError.http(401):
                     needsLogin = true
                     message = provider == .muse ? "Open Muse Code and run /login, then refresh the connection."
-                        : provider == .grok ? "Run grok login, then refresh the connection."
-                        : "Open agy CLI to restore your session, then refresh the connection."
+                        : "Run grok login, then refresh the connection."
                 case ProviderConnectionError.http(429):
                     cooldown[provider] = Date().addingTimeInterval(900)
                     message = "Rate limited. Retrying in 15 minutes."
                 default:
                     message = provider == .muse ? "Could not read Muse Code usage. Check your CLI login, then refresh."
-                        : provider == .grok ? "Could not read Grok usage. Try refreshing the connection."
-                        : "Could not read Antigravity usage. Check your agy CLI login, then refresh."
+                        : "Could not read Grok usage. Try refreshing the connection."
                 }
                 snapshots[provider] = provider == .muse
                     ? MuseConnection.failedSnapshot(previous: snapshots[provider], failure: museFailure,
@@ -151,6 +161,24 @@ final class ProviderConnectionStore: ObservableObject {
     }
 
     func connect(_ provider: IslandProvider) {
+        connect(
+            provider,
+            writeScript: { content, url in
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            },
+            setPermissions: { attributes, path in
+                try FileManager.default.setAttributes(attributes, ofItemAtPath: path)
+            },
+            openFile: { NSWorkspace.shared.open($0) }
+        )
+    }
+
+    func connect(
+        _ provider: IslandProvider,
+        writeScript: (String, URL) throws -> Void,
+        setPermissions: ([FileAttributeKey: Any], String) throws -> Void,
+        openFile: (URL) -> Bool
+    ) {
         guard !provider.usesLegacyUsage else { return }
         let command = provider == .muse ? "muse" : provider == .grok ? "grok" : "agy"
         guard let binary = ProviderSessionRecovery.binary(command) else {
@@ -163,15 +191,40 @@ final class ProviderConnectionStore: ObservableObject {
         let quoted = "'" + binary.replacingOccurrences(of: "'", with: "'\\''") + "'"
         do {
             let arguments = provider == .grok ? " login" : ""
-            try ("#!/bin/sh\n" + quoted + arguments + "\n").write(to: file, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-            NSWorkspace.shared.open(file)
+            try writeScript("#!/bin/sh\n" + quoted + arguments + "\n", file)
+            try setPermissions([.posixPermissions: 0o700], file.path)
         } catch {
-            snapshots[provider] = ConnectedUsage(message: provider == .muse
-                ? "Open Muse Code and run /login, then refresh the connection."
-                : provider == .grok
-                ? "Run grok login in Terminal, then refresh the connection."
-                : "Open agy CLI to restore your session, then refresh the connection.", needsLogin: true)
+            try? FileManager.default.removeItem(at: file)
+            recordLocalLaunchFailure(for: provider)
+            return
         }
+        if !openFile(file) {
+            recordLocalLaunchFailure(for: provider)
+        }
+    }
+
+    // R11-03: local launcher script write, permission, or open failures are not
+    // account authentication failures. Preserve any existing successful snapshot.
+    private func recordLocalLaunchFailure(for provider: IslandProvider) {
+        let message: String
+        switch provider {
+        case .muse:
+            message = "Could not create the Muse Code launcher script. Open Muse Code and run /login, then refresh."
+        case .grok:
+            message = "Could not create the Grok CLI launcher script. Run grok login in Terminal, then refresh."
+        default:
+            message = "Could not create the agy CLI launcher script. Open agy CLI in Terminal, then refresh."
+        }
+        if var previous = snapshots[provider], !previous.limits.isEmpty, previous.updatedAt != nil {
+            previous.message = message
+            previous.needsLogin = false
+            previous.refreshFailed = true
+            snapshots[provider] = previous
+            return
+        }
+        snapshots[provider] = ConnectedUsage(
+            message: message,
+            needsLogin: snapshots[provider]?.needsLogin ?? false
+        )
     }
 }

@@ -167,10 +167,29 @@ swiftc \
   Sources/Model/ProviderQuotaPreferences.swift \
   Sources/Usage/ConnectedUsage.swift \
   Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
   Sources/Usage/AntigravityConnection.swift \
   Tests/ProviderConnectionTests.swift
 
 "$OUT_DIR/provider-connection-tests"
+
+swiftc \
+  -parse-as-library \
+  -o "$OUT_DIR/provider-selection-settings-tests" \
+  Sources/Model/IslandProvider.swift \
+  Sources/Model/ProviderVisibilityStore.swift \
+  Sources/Model/UsageDisplayModeStore.swift \
+  Sources/Usage/AppUsage.swift \
+  Sources/Usage/ClaudeCredentials.swift \
+  Sources/Model/ProviderQuotaPreferences.swift \
+  Sources/Usage/ConnectedUsage.swift \
+  Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
+  Sources/Usage/AntigravityConnection.swift \
+  Sources/Views/Settings/ProviderSelectionView.swift \
+  Tests/ProviderSelectionSettingsTests.swift
+
+"$OUT_DIR/provider-selection-settings-tests"
 
 
 swiftc \
@@ -181,6 +200,7 @@ swiftc \
   Sources/Usage/AppUsage.swift \
   Sources/Usage/ConnectedUsage.swift \
   Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
   Sources/Usage/AntigravityConnection.swift \
   Tests/AntigravityCLIConnectionTests.swift
 
@@ -194,6 +214,7 @@ swiftc \
   Sources/Usage/AppUsage.swift \
   Sources/Usage/ConnectedUsage.swift \
   Sources/Usage/GrokConnection.swift \
+  Sources/Usage/ProviderSessionRecovery.swift \
   Sources/Usage/AntigravityConnection.swift \
   Tests/GrokBillingTests.swift
 

@@ -217,6 +217,15 @@
 "Sign in with agy CLI to connect your subscription." = "Sign in with agy CLI to connect your subscription.";
 "Open agy CLI to restore your session, then refresh the connection." = "Open agy CLI to restore your session, then refresh the connection.";
 "Could not read Antigravity usage. Check your agy CLI login, then refresh." = "Could not read Antigravity usage. Check your agy CLI login, then refresh.";
+"agy CLI was not found. Install it or add it to PATH, then refresh." = "agy CLI was not found. Install it or add it to PATH, then refresh.";
+"Antigravity usage query timed out. Try refreshing again." = "Antigravity usage query timed out. Try refreshing again.";
+"Could not connect to Antigravity. Check your network, then refresh." = "Could not connect to Antigravity. Check your network, then refresh.";
+"agy CLI returned no usage data. Try refreshing again." = "agy CLI returned no usage data. Try refreshing again.";
+"Could not parse Antigravity usage data from agy CLI." = "Could not parse Antigravity usage data from agy CLI.";
+"Antigravity usage query failed. Try refreshing again." = "Antigravity usage query failed. Try refreshing again.";
+"Antigravity usage data is unavailable from agy CLI." = "Antigravity usage data is unavailable from agy CLI.";
+"Could not query Antigravity usage from agy CLI. Check your CLI setup, then refresh." = "Could not query Antigravity usage from agy CLI. Check your CLI setup, then refresh.";
+"Could not read Antigravity usage. Try refreshing the connection." = "Could not read Antigravity usage. Try refreshing the connection.";
 "Checking connection" = "Checking connection";
 "Signed in" = "Signed in";
 "Sign-in required" = "Sign-in required";

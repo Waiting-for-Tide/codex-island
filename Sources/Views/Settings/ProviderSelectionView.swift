@@ -200,6 +200,138 @@ struct ProviderConnectionSection: View {
     }
 }
 
+enum ProviderMetricSelectionLogic {
+    /// Filters index-only anonymous Antigravity buckets out of selectable setting options.
+    /// Other providers and unpinned live viewing remain untouched.
+    static func selectableLimits(_ limits: [ConnectedLimit], provider: IslandProvider) -> [ConnectedLimit] {
+        guard provider == .antigravity else { return limits }
+        return limits.filter { !ProviderQuotaPreferences.isUnstableAnonymousBucketID($0.id) }
+    }
+
+    /// Resolves the group currently shown for display or explicit user actions only.
+    /// Never persists or rewrites existing selections on its own.
+    static func activeGroupID(selection: QuotaSelection, displayed: [ConnectedLimit]) -> String? {
+        selection.groupID ?? displayed.first?.groupID
+    }
+
+    static func candidates(
+        usage: ConnectedUsage,
+        provider: IslandProvider,
+        selection: QuotaSelection,
+        displayed: [ConnectedLimit]
+    ) -> [ConnectedLimit] {
+        guard let group = activeGroupID(selection: selection, displayed: displayed) else { return [] }
+        return selectableLimits(usage.limits.filter { $0.groupID == group }, provider: provider)
+    }
+
+    static func primaryCandidates(provider: IslandProvider, displayed: [ConnectedLimit]) -> [ConnectedLimit] {
+        selectableLimits(displayed, provider: provider)
+    }
+
+    static func selectedPrimaryID(selection: QuotaSelection, primaryCandidates: [ConnectedLimit]) -> String {
+        if let primaryID = selection.primaryID, primaryCandidates.contains(where: { $0.id == primaryID }) {
+            return primaryID
+        }
+        return primaryCandidates.first?.id ?? ""
+    }
+
+    static func updateGroupSelection(groupID: String) -> QuotaSelection {
+        QuotaSelection(groupID: groupID)
+    }
+
+    static func updatePrimarySelection(
+        selection: QuotaSelection,
+        provider: IslandProvider,
+        displayed: [ConnectedLimit],
+        newID: String
+    ) -> QuotaSelection? {
+        guard !newID.isEmpty,
+              let target = primaryCandidates(provider: provider, displayed: displayed)
+                .first(where: { $0.id == newID }) else {
+            return nil
+        }
+        if let existingGroup = selection.groupID, existingGroup != target.groupID {
+            return nil
+        }
+        var next = selection
+        next.groupID = target.groupID
+        next.primaryID = target.id
+        clearAmbiguityBlocks(in: &next, resolvedGroupID: target.groupID, selectedMetricIDs: [target.id])
+        return next
+    }
+
+    static func updateMetricSelection(
+        selection: QuotaSelection,
+        provider: IslandProvider,
+        usage: ConnectedUsage,
+        displayed: [ConnectedLimit],
+        index: Int,
+        newID: String
+    ) -> QuotaSelection? {
+        guard index >= 0 else { return nil }
+        if !newID.isEmpty, provider == .antigravity,
+           ProviderQuotaPreferences.isUnstableAnonymousBucketID(newID) {
+            return nil
+        }
+        guard let group = activeGroupID(selection: selection, displayed: displayed) else {
+            return nil
+        }
+        let selectable = candidates(usage: usage, provider: provider, selection: selection, displayed: displayed)
+        let resolvedGroupID: String
+        if newID.isEmpty {
+            resolvedGroupID = group
+        } else {
+            guard let chosen = selectable.first(where: { $0.id == newID }) else {
+                return nil
+            }
+            resolvedGroupID = chosen.groupID
+        }
+        if let existingGroup = selection.groupID, existingGroup != resolvedGroupID {
+            return nil
+        }
+
+        // Base slot updates on selectable displayed items so unedited anonymous neighbors
+        // are never pinned into metricIDs.
+        var ids = primaryCandidates(provider: provider, displayed: displayed).map(\.id)
+        if newID.isEmpty {
+            guard ids.indices.contains(index) else { return nil }
+            ids.remove(at: index)
+        } else if let other = ids.firstIndex(of: newID), other != index {
+            guard ids.indices.contains(index) else { return nil }
+            ids.swapAt(index, other)
+        } else if ids.indices.contains(index) {
+            ids[index] = newID
+        } else {
+            ids.append(newID)
+        }
+        guard !ids.isEmpty else { return nil }
+
+        var next = selection
+        next.groupID = resolvedGroupID
+        next.metricIDs = ids
+        if let primary = next.primaryID, !ids.contains(primary) { next.primaryID = nil }
+        clearAmbiguityBlocks(in: &next, resolvedGroupID: resolvedGroupID, selectedMetricIDs: ids)
+        return next
+    }
+
+    private static func clearAmbiguityBlocks(
+        in selection: inout QuotaSelection,
+        resolvedGroupID: String,
+        selectedMetricIDs: [String]
+    ) {
+        selection.blockedImplicitGroup = nil
+        if let blockedGroups = selection.blockedLegacyGroupIDs {
+            let remaining = blockedGroups.filter { $0 != resolvedGroupID }
+            selection.blockedLegacyGroupIDs = remaining.isEmpty ? nil : remaining
+        }
+        if let blockedMetrics = selection.blockedLegacyMetricIDs {
+            let selectedSet = Set(selectedMetricIDs)
+            let remaining = blockedMetrics.filter { !selectedSet.contains($0) }
+            selection.blockedLegacyMetricIDs = remaining.isEmpty ? nil : remaining
+        }
+    }
+}
+
 private struct ProviderMetricSelection: View {
     let provider: IslandProvider
     let usage: ConnectedUsage
@@ -211,8 +343,11 @@ private struct ProviderMetricSelection: View {
     private var displayed: [ConnectedLimit] { ProviderQuotaPreferences.resolve(usage, selection: selection) }
     private var groupIDs: [String] { Array(Set(usage.limits.map(\.groupID))).sorted() }
     private var candidates: [ConnectedLimit] {
-        let group = selection.groupID ?? displayed.first?.groupID
-        return usage.limits.filter { $0.groupID == group }
+        ProviderMetricSelectionLogic.candidates(
+            usage: usage, provider: provider, selection: selection, displayed: displayed)
+    }
+    private var primaryCandidates: [ConnectedLimit] {
+        ProviderMetricSelectionLogic.primaryCandidates(provider: provider, displayed: displayed)
     }
 
     var body: some View {
@@ -252,7 +387,7 @@ private struct ProviderMetricSelection: View {
             if groupIDs.count > 1 {
                 Picker(L10n.tr("Model group"), selection: Binding(
                     get: { selection.groupID ?? displayed.first?.groupID ?? "" },
-                    set: { preferences.save(QuotaSelection(groupID: $0), for: scope) }
+                    set: { preferences.save(ProviderMetricSelectionLogic.updateGroupSelection(groupID: $0), for: scope) }
                 )) {
                     ForEach(groupIDs, id: \.self) { id in
                         Text(usage.limits.first { $0.groupID == id }?.groupLabel ?? id).tag(id)
@@ -264,12 +399,20 @@ private struct ProviderMetricSelection: View {
             if candidates.count > 1 {
                 metricPicker(index: 0)
                 metricPicker(index: 1)
-                if displayed.count > 1 {
+                if primaryCandidates.count > 1 {
                     Picker(L10n.tr("Peek and alerts"), selection: Binding(
-                        get: { selection.primaryID ?? displayed.first?.id ?? "" },
-                        set: { var next = selection; next.primaryID = $0; preferences.save(next, for: scope) }
+                        get: {
+                            ProviderMetricSelectionLogic.selectedPrimaryID(
+                                selection: selection, primaryCandidates: primaryCandidates)
+                        },
+                        set: { id in
+                            if let next = ProviderMetricSelectionLogic.updatePrimarySelection(
+                                selection: selection, provider: provider, displayed: displayed, newID: id) {
+                                preferences.save(next, for: scope)
+                            }
+                        }
                     )) {
-                        ForEach(displayed) { Text(L10n.tr($0.label)).tag($0.id) }
+                        ForEach(primaryCandidates) { Text(L10n.tr($0.label)).tag($0.id) }
                     }
                 }
             } else {
@@ -286,19 +429,17 @@ private struct ProviderMetricSelection: View {
 
     private func metricPicker(index: Int) -> some View {
         Picker(L10n.tr(index == 0 ? "First metric" : "Second metric"), selection: Binding(
-            get: { displayed.indices.contains(index) ? displayed[index].id : "" },
+            get: { primaryCandidates.indices.contains(index) ? primaryCandidates[index].id : "" },
             set: { id in
-                var next = selection
-                var ids = displayed.map(\.id)
-                if id.isEmpty {
-                    if ids.indices.contains(index) { ids.remove(at: index) }
-                } else if let other = ids.firstIndex(of: id), other != index {
-                    if ids.indices.contains(index) { ids.swapAt(index, other) }
-                } else if ids.indices.contains(index) { ids[index] = id }
-                else { ids.append(id) }
-                next.metricIDs = ids
-                if let primary = next.primaryID, !ids.contains(primary) { next.primaryID = nil }
-                preferences.save(next, for: scope)
+                if let next = ProviderMetricSelectionLogic.updateMetricSelection(
+                    selection: selection,
+                    provider: provider,
+                    usage: usage,
+                    displayed: displayed,
+                    index: index,
+                    newID: id) {
+                    preferences.save(next, for: scope)
+                }
             }
         )) {
             ForEach(candidates) { Text(L10n.tr($0.label)).tag($0.id) }
