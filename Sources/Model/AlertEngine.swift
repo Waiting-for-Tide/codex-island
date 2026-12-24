@@ -234,20 +234,30 @@ enum AlertDecision {
         let window: WindowUsage
         var windowKind: UsageWindow = .fiveHour
         var metricID: String?
+        /// Original connected limit kind when sourced from `connected(...)`.
+        /// `.other` is excluded from fixed-window alerts; `.credits` retains Grok behavior.
+        var limitKind: ConnectedLimitKind? = nil
+        /// True when a connected limit relies on an unstable index-only identity (R11-04).
+        var unstableIdentity: Bool = false
 
         static func connected(provider: AlertEngine.Provider, visible: Bool,
                               usage: ConnectedUsage, limit: ConnectedLimit?) -> Self {
             Self(provider: provider, visible: visible, window: limit?.window ?? .unknown,
                  windowKind: limit?.kind == .weekly ? .weekly : .fiveHour,
-                 metricID: limit.map { usage.historyKey(provider: provider, limit: $0) })
+                 metricID: limit.map { usage.historyKey(provider: provider, limit: $0) },
+                 limitKind: limit?.kind,
+                 unstableIdentity: limit.map {
+                     provider == .antigravity && ProviderQuotaPreferences.isUnstableAnonymousBucketID($0.id)
+                 } ?? false)
         }
 
         var permitsResetlessCrossings: Bool { provider == .muse || windowKind == .monthly }
+        var isExcludedFromFixedWindowAlerts: Bool { limitKind == .other || unstableIdentity }
     }
 
     /// Returns severity per visible window whose percent meets at least the
-    /// warning threshold. Hidden providers and `.error`-only windows yield
-    /// no entry.
+    /// warning threshold. Hidden providers, `.other` unknown windows, and
+    /// `.error`-only windows yield no entry.
     static func computeSeverity(
         inputs: [WindowInput],
         warning: Int,
@@ -255,7 +265,7 @@ enum AlertDecision {
     ) -> [AlertEngine.Provider: AlertEngine.Severity] {
         var out: [AlertEngine.Provider: AlertEngine.Severity] = [:]
         for input in inputs {
-            guard input.visible else { continue }
+            guard input.visible, !input.isExcludedFromFixedWindowAlerts else { continue }
             // Treat error-only states (no value, error set) as "no signal".
             if !input.window.hasPercentageReading { continue }
             let pct = input.window.percentInt
@@ -294,6 +304,7 @@ enum AlertDecision {
         var next = previous
 
         for input in inputs {
+            guard !input.isExcludedFromFixedWindowAlerts else { continue }
             if let currentReset = input.window.resetAt {
                 next = Set(next.compactMap { key in
                     guard key.provider == input.provider, key.windowKind == input.windowKind,
@@ -322,7 +333,7 @@ enum AlertDecision {
         var maxSeverity: AlertEngine.Severity = .none
 
         for input in inputs {
-            guard input.visible else { continue }
+            guard input.visible, !input.isExcludedFromFixedWindowAlerts else { continue }
             let resetAt = input.window.resetAt
             guard resetAt != nil || input.permitsResetlessCrossings else { continue }
             if !input.window.hasPercentageReading { continue }
